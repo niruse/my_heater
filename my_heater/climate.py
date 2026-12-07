@@ -479,11 +479,14 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             self._last_heating_seen = now # Idle-off counts from here
             self.last_mode_change_time = now # Record mode change time
             self._last_sync_reason = None
-            await self._start_monitoring_task()
             if self._mode_button and (current_mode == HVACMode.FAN_ONLY or scene_activated):
                 # Switched on, the heater resumes its last mode, which may be fan only
                 self._mode_task = self.hass.async_create_task(
                     self._step_mode_to(HVACMode.HEAT, wait_first=scene_activated))
+            # After the mode task (Nir 12-07): the monitor starts eagerly, and its first pass ran
+            # _dial_sync before the step existed; its wake press met the step's press in the same
+            # millisecond and one degree was lost (35 asked, 34 on the heater).
+            await self._start_monitoring_task()
             _LOGGER.info("%s: Set HVAC mode to HEAT. Monitoring task started. Scene activated: %s", self.entity_id, scene_activated)
 
         elif hvac_mode == HVACMode.OFF:
