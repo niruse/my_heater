@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant, callback, Event, State # Added Sta
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 # Event helpers
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers import entity_registry as er
 # State restoration helper
 from homeassistant.helpers.restore_state import RestoreEntity # Use RestoreEntity for state restoration capabilities
 
@@ -111,15 +112,31 @@ FAN_STOPPED_PASSES = 2           # monitor passes at ~0 W before FAN_ONLY shows 
 WAKE_NUDGE_IDLE_SECONDS = 120     # no heating for this long before a press
 WAKE_NUDGE_INTERVAL_SECONDS = 120 # one press per 2 minutes (Nir)
 WAKE_NUDGE_MAX_PRESSES = 10
-WAKE_NUDGE_STEPS = 2              # dial steps per nudge (10 nudges = up to 20 degrees)
+WAKE_NUDGE_STEPS = 1              # dial steps per nudge. Nir 12-04 evening: only 2 quick presses (the wake press + one degree); it was 2
+# Nir 12-04: the auto-off timer started from zero again and again. The integration decided by itself that the
+# heater was off (room cooled while it rested, or a Home Assistant restart found it resting) and then saw it
+# heat again, which started a new timer. Now a heater seen heating again within this long of such a guess
+# was never off: the old timer goes on. A real OFF command or the timer's own OFF do not carry anything.
+TIMER_CARRY_MINUTES = 20
+TIMER_CARRY_REASONS = ("room_cooling", "no_heating", "fan_stopped", "already_off")
+STARTUP_GRACE_SECONDS = 300       # no temperature-up press this soon after Home Assistant starts: the plug has not reported yet,
+                                  # so a heater that heats looked idle and got +2 at 18:53 on 12-04 (Nir: never raise while it works)
 # The heater's display sleeps: the first temperature key after a pause only wakes it and
 # shows the setting; only the next presses change it (proven live 2026-11-19 on the
 # parents heater: 10 single presses 2 min apart did nothing, 3 presses 1.5 s apart heated
 # at once; the old cloud scene did nothing alone either). So a run of temperature presses
 # starts with one wake press unless a temperature key went out within DISPLAY_AWAKE_SECONDS.
 DISPLAY_AWAKE_SECONDS = 4
-TEMP_KEY_GAP_SECONDS = 1.5
+# After a house power cut the heater's own dial comes back at this (Nir, 12-02), whatever
+# it was before. The integration then presses the keys to bring it to the chosen target.
+POWER_CUT_DIAL = 23
+# Temperature key presses for one degree on the heater's dial (after the wake press).
+PRESSES_PER_DEGREE = 1
+TEMP_KEY_GAP_SECONDS = 1.0      # 1.5 was proven live 11-19; 12-04 one press of nine was lost (display asleep again?), Nir chose 1.0
 WAKE_NUDGE_WINDOW_MINUTES = 30    # only this soon after HEAT started
+# The dial is never pushed more than this above the chosen target (Nir, 12-04: the parents
+# heater was pushed 16 above a target of 30 and heated for 26 minutes without a rest).
+MAX_DIAL_ABOVE_TARGET = 5
 WARMED_UP_SECONDS = 90           # 11-17 blow was 66 s
 
 async def async_setup_entry(
@@ -219,12 +236,22 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         self._last_maintenance_time = None  # Last temp-maintenance IR press
         self._last_temp_key_time = None     # Last temperature key sent (the display stays awake briefly)
         self._wake_presses = 0              # Temperature-up presses of this warm-up (see WAKE_NUDGE_*)
+        self._boot_time = datetime.now(timezone.utc)   # see STARTUP_GRACE_SECONDS
+        self._carry_start = None            # timer start of the run we guessed was over (see TIMER_CARRY_MINUTES)
+        self._carry_off_time = None         # when we guessed it
         self._last_wake_time = None
+        # How far the heater's own dial is from the target the user chose (degrees, + above).
+        # The shown target is the user's choice and the integration never changes it (Nir,
+        # 12-02): a wake nudge leaves the dial above it, a power cut leaves the dial at
+        # POWER_CUT_DIAL, and _dial_sync presses the keys until the two agree again.
+        self._dial_extra = 0
+        self._dial_synced_at = None         # when _dial_sync last finished (see _step_mode_to)
         self._warmed_up = False             # A heating run of WARMED_UP_SECONDS seen this session
         self._heat_run_start = None         # Start of the current unbroken heating run
         self._heat_runs = 0                 # Heating runs finished this session
         self._last_sync_reason = None       # Why the mode last changed without a user command
         self._power_sensor_listener_remove = None # To unsubscribe from power sensor updates
+        self._plug_switch_listener_remove = None  # To unsubscribe from the plug's own switch
 
         # --- Unique ID ---
         # Ensure a unique ID based on the config entry for persistence
@@ -353,6 +380,14 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             "rest_peak_temperature": self._rest_peak_temp,
             # Saved with the state, so a restart resumes the timer instead of restarting it
             "heat_started": self._heat_start_time.isoformat() if self._heat_start_time else None,
+            # For the dashboard: when the auto-off timer will press OFF
+            "timer_ends": ((self._heat_start_time + timedelta(minutes=self._timer_duration_minutes)).isoformat()
+                           if self._heat_start_time and self._timer_duration_minutes > 0
+                           and self._attr_hvac_mode != HVACMode.OFF else None),
+            "timer_minutes": self._timer_duration_minutes,
+            # Saved with the state: see TIMER_CARRY_MINUTES
+            "timer_carry_start": self._carry_start.isoformat() if self._carry_start else None,
+            "timer_carry_off": self._carry_off_time.isoformat() if self._carry_off_time else None,
             "last_command": self._last_command_time.isoformat() if self._last_command_time else None,
             "last_sync_reason": self._last_sync_reason,
             "pending_mode": self._pending_mode,
@@ -362,6 +397,8 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             # Saved with the state: a restart mid-session must not nudge a resting heater
             "warmed_up": self._warmed_up,
             "wake_presses": self._wake_presses,
+            # Saved with the state: how far the heater's dial is above the shown target
+            "dial_extra": self._dial_extra,
         }
 
     def _power_level(self, power):
@@ -494,15 +531,18 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             _LOGGER.warning("%s: Target temp %.1f out of range (%.1f-%.1f)", self.entity_id, target_temp, self._attr_min_temp, self._attr_max_temp)
             return
 
-        current_target = self._attr_target_temperature
+        # Where the heater's dial is: the shown target plus what the wake nudge pressed
+        current_target = max(self._attr_min_temp,
+                             min(self._attr_target_temperature + self._dial_extra, self._attr_max_temp))
         # Calculate difference in whole steps
         difference = round(target_temp - current_target)
 
         if difference == 0:
             _LOGGER.debug("%s: Target temp %.1f already set.", self.entity_id, target_temp)
-            # Ensure internal state matches requested state if somehow different
-            if self._attr_target_temperature != target_temp:
+            # The dial is there already: show what was asked
+            if self._attr_target_temperature != target_temp or self._dial_extra:
                  self._attr_target_temperature = target_temp
+                 self._dial_extra = 0
                  self.async_write_ha_state()
             return
 
@@ -521,6 +561,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         # Clamp calculated temp to min/max just in case
         new_calculated_temp = max(self._attr_min_temp, min(self._attr_max_temp, new_calculated_temp))
 
+        self._dial_extra = 0   # the dial and the shown target are the same again
         if success_count == steps:
             # If all steps succeeded, ensure it's exactly the requested target_temp
             self._attr_target_temperature = target_temp
@@ -705,12 +746,24 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         self._heat_unverified = False
         if hvac_mode in (HVACMode.HEAT, HVACMode.FAN_ONLY):
             if self._heat_start_time is None:
-                self._heat_start_time = now
-                self._reset_warm_up()
+                if (reason in ("heating_detected", "fan_detected") and self._carry_start is not None
+                        and self._carry_off_time is not None
+                        and now - self._carry_off_time <= timedelta(minutes=TIMER_CARRY_MINUTES)):
+                    self._heat_start_time = self._carry_start
+                    _LOGGER.info("%s: on again %d s after it was taken to be off: the timer goes on from %s.",
+                                 self.entity_id, (now - self._carry_off_time).total_seconds(), self._carry_start)
+                else:
+                    self._heat_start_time = now
+                    self._reset_warm_up()
+            self._carry_start = self._carry_off_time = None
             if hvac_mode == HVACMode.HEAT:
                 self._last_heating_seen = now
             self.hass.async_create_task(self._start_monitoring_task())
         else:
+            if reason in TIMER_CARRY_REASONS and self._heat_start_time is not None:
+                self._carry_start, self._carry_off_time = self._heat_start_time, now
+            else:
+                self._carry_start = self._carry_off_time = None
             self._heat_start_time = None
         _LOGGER.info("%s: Synced mode to %s (%s).", self.entity_id, hvac_mode, reason)
         self.async_write_ha_state()
@@ -825,7 +878,9 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                     break
 
                 # --- 3b. Wake nudge: on in HEAT but the dial is below the room ---
-                if self._wake_nudge_due(now, power):
+                if self._dial_sync_due(power):
+                    await self._dial_sync(power)
+                elif self._wake_nudge_due(now, power):
                     await self._wake_nudge(now, power)
 
                 # --- 4. Temperature Maintenance (opt-in) ---
@@ -877,14 +932,34 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         _LOGGER.info("%s: Warmed up (%s): no more wake presses.", self.entity_id, why)
         self.async_write_ha_state()
 
+    def _keys_just_pressed(self, now) -> bool:
+        """A temperature key went out in the last WAKE_NUDGE_INTERVAL_SECONDS.
+
+        One run of presses per interval, whoever sends it: on 12-04 the wake nudge (wake press + 1)
+        and the maintenance press (+1, display still awake) ran in the same loop pass, so Nir
+        saw 3 presses and +2 degrees instead of 2 presses and +1.
+        """
+        return (self._last_temp_key_time is not None
+                and (now - self._last_temp_key_time).total_seconds() < WAKE_NUDGE_INTERVAL_SECONDS)
+
+    def _booting(self, now) -> bool:
+        """Home Assistant started a moment ago: the power reading is not to be trusted yet."""
+        return (now - self._boot_time).total_seconds() < STARTUP_GRACE_SECONDS
+
     def _wake_nudge_due(self, now, power) -> bool:
         """In the warm-up, idle with the heater on: time for one temperature-up press."""
         return (
             self._attr_hvac_mode == HVACMode.HEAT
             and not self._warmed_up
             and self._wake_presses < WAKE_NUDGE_MAX_PRESSES
+            and self._dial_extra < MAX_DIAL_ABOVE_TARGET
+            and not self._booting(now)
+            and not self._keys_just_pressed(now)
             and self._heat_start_time is not None
             and (now - self._heat_start_time) <= timedelta(minutes=WAKE_NUDGE_WINDOW_MINUTES)
+            # only while the room has not reached the target the user chose
+            and (self.current_temperature is None or self._attr_target_temperature is None
+                 or self.current_temperature < self._attr_target_temperature)
             and power is not None
             and not self._is_heating(power)
             and not self._is_fan(power)
@@ -898,16 +973,46 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         )
 
     async def _wake_nudge(self, now, power):
-        """Press temperature up once; the shown target follows the dial."""
+        """Press temperature up; the shown target stays what the user chose (see _dial_extra)."""
         self._wake_presses += 1
         self._last_wake_time = now
         _LOGGER.info("%s: HEAT but no heating for %d s (%.1f W, room %s): dial below the room? "
                      "Temperature up (%d/%d).", self.entity_id, (now - self._last_heating_seen).total_seconds(),
                      power, self.current_temperature, self._wake_presses, WAKE_NUDGE_MAX_PRESSES)
-        done = await self._press_temp_keys(self._temperature_up_scene, WAKE_NUDGE_STEPS,
+        done = await self._press_temp_keys(self._temperature_up_scene,
+                                           max(1, min(WAKE_NUDGE_STEPS, MAX_DIAL_ABOVE_TARGET - self._dial_extra)),
                                            f"wake nudge ({self._wake_presses})")
         if done:
-            self._attr_target_temperature = min(self._attr_target_temperature + done, self._attr_max_temp)
+            dial = min(self._attr_target_temperature + self._dial_extra + done, self._attr_max_temp)
+            self._dial_extra = round(dial - self._attr_target_temperature)
+        self.async_write_ha_state()
+
+    def _dial_sync_due(self, power) -> bool:
+        """The heater's dial is not at the chosen target and can be pressed there now.
+
+        Below the target (after a power cut): as soon as the heater is on, in fan or heat.
+        Above it (after wake nudges): once it heats, so the nudges have done their work.
+        """
+        if (not self._dial_extra or power is None or self._attr_hvac_mode != HVACMode.HEAT
+                or self._stepping_mode() or not (self._pending_task is None or self._pending_task.done())):
+            return False
+        if self._dial_extra < 0:
+            return self._is_heating(power) or self._is_fan(power)
+        # With temperature maintenance the dial is meant to sit above the target: that is
+        # how the room is brought up to it, so it is not pressed back.
+        return self._is_heating(power) and not self._temp_maintenance_enabled
+
+    async def _dial_sync(self, power):
+        """Press the temperature keys until the heater's dial is at the chosen target."""
+        steps = abs(self._dial_extra)
+        up = self._dial_extra < 0
+        _LOGGER.info("%s: The dial is %d %s the chosen %.1f (%.1f W): temperature %s %d.", self.entity_id,
+                     steps, "below" if up else "above", self._attr_target_temperature, power,
+                     "up" if up else "down", steps)
+        done = await self._press_temp_keys(self._temperature_up_scene if up else self._temperature_down_scene,
+                                           steps, "dial to target")
+        self._dial_extra += done if up else -done
+        self._dial_synced_at = datetime.now(timezone.utc)
         self.async_write_ha_state()
 
     async def _press_temp_keys(self, scene, steps, description) -> int:
@@ -925,15 +1030,16 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             self._last_temp_key_time = datetime.now(timezone.utc)
             await asyncio.sleep(TEMP_KEY_GAP_SECONDS)
         done = 0
-        for i in range(steps):
-            if not await self._activate_scene(scene, f"{description} {i + 1}/{steps}"):
-                _LOGGER.error("%s: %s stopped at step %d (key failed).", self.entity_id, description, i + 1)
+        presses = steps * PRESSES_PER_DEGREE     # steps are degrees on the dial
+        for i in range(presses):
+            if not await self._activate_scene(scene, f"{description} {i + 1}/{presses}"):
+                _LOGGER.error("%s: %s stopped at press %d (key failed).", self.entity_id, description, i + 1)
                 break
             done += 1
             self._last_temp_key_time = datetime.now(timezone.utc)
-            if i < steps - 1:
+            if i < presses - 1:
                 await asyncio.sleep(TEMP_KEY_GAP_SECONDS)
-        return done
+        return done // PRESSES_PER_DEGREE
 
     async def _maintain_temperature(self, now, power):
         """Press UP/DOWN when the room is far from target (only if enabled in options).
@@ -947,15 +1053,73 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         target_temp = self._attr_target_temperature
         if current_temp is None or target_temp is None or power is None:
             return
+        # The target is the room temperature the user chose and is never changed here; the
+        # heater's dial (target + _dial_extra) is the lever, and stays within the heater's range.
         difference = current_temp - target_temp
-        if difference < -1 and not self._is_heating(power):
-            _LOGGER.debug("%s: [Monitor] Temp too low (%.1f) & not heating. Activating UP scene.", self.entity_id, difference)
+        dial = target_temp + self._dial_extra
+        if self._stepping_mode() or not (self._pending_task is None or self._pending_task.done()):
+            return
+        if self._keys_just_pressed(datetime.now(timezone.utc)):
+            return
+        # "Rests" means no heating seen for a while: the plug reports late, and a heater that
+        # has just started must not get a press (Nir, 12-02).
+        rested = (self._last_heating_seen is None
+                  or (now - self._last_heating_seen).total_seconds() >= WAKE_NUDGE_IDLE_SECONDS)
+        if (difference < -1 and not self._is_heating(power) and rested and dial < self._attr_max_temp
+                and self._dial_extra < MAX_DIAL_ABOVE_TARGET and not self._booting(now)):
+            _LOGGER.info("%s: Room %.1f is below the chosen %.1f and the heater rests (dial about %.0f): "
+                         "temperature up.", self.entity_id, current_temp, target_temp, dial)
             self._last_maintenance_time = now
-            await self._press_temp_keys(self._temperature_up_scene, 1, "monitor temp up")
-        elif difference > 1 and self._is_heating(power):
-            _LOGGER.debug("%s: [Monitor] Temp too high (%.1f) & heating. Activating DOWN scene.", self.entity_id, difference)
+            # the run proven live on 11-19: the wake press and two steps, 1.5 s apart
+            self._dial_extra += await self._press_temp_keys(
+                self._temperature_up_scene, max(1, min(WAKE_NUDGE_STEPS, MAX_DIAL_ABOVE_TARGET - self._dial_extra)),
+                "monitor temp up")
+            self.async_write_ha_state()
+        elif difference > 1 and self._is_heating(power) and dial > self._attr_min_temp:
+            _LOGGER.info("%s: Room %.1f is above the chosen %.1f and the heater heats (dial about %.0f): "
+                         "temperature down.", self.entity_id, current_temp, target_temp, dial)
             self._last_maintenance_time = now
-            await self._press_temp_keys(self._temperature_down_scene, 1, "monitor temp down")
+            self._dial_extra -= await self._press_temp_keys(self._temperature_down_scene, WAKE_NUDGE_STEPS,
+                                                            "monitor temp down")
+            self.async_write_ha_state()
+
+
+    # --- The heater's dial went back to POWER_CUT_DIAL ---
+    def _dial_reset(self, why):
+        """The heater lost power, or left fan only: its dial shows POWER_CUT_DIAL again (Nir, 12-04).
+
+        The chosen target stays; _dial_sync presses the dial back up to it once the heater is on.
+        """
+        if self._attr_target_temperature is None:
+            return
+        self._dial_extra = round(POWER_CUT_DIAL - self._attr_target_temperature)
+        _LOGGER.info("%s: %s: the dial is taken to be %d, %d from the chosen %.1f.", self.entity_id, why,
+                     POWER_CUT_DIAL, self._dial_extra, self._attr_target_temperature)
+        self.async_write_ha_state()
+
+    @callback
+    def _async_plug_switch_changed(self, event: Event) -> None:
+        """The plug that feeds the heater was switched off: the heater lost power."""
+        old_state: State | None = event.data.get("old_state")
+        new_state: State | None = event.data.get("new_state")
+        if old_state is None or new_state is None or old_state.state != "on" or new_state.state != "off":
+            return
+        self._power_cut_suspected = True
+        self._dial_reset(f"the plug {new_state.entity_id} was switched off")
+
+    def _plug_switches(self):
+        """The on/off switches of the plug that carries the power sensor (not child lock and the like)."""
+        try:
+            reg = er.async_get(self.hass)
+            entry = reg.async_get(self._power_usage_sensor)
+            if entry is None or not entry.device_id:
+                return []
+            return [e.entity_id for e in er.async_entries_for_device(reg, entry.device_id)
+                    if e.domain == "switch" and not e.disabled_by
+                    and not any(w in e.entity_id for w in ("child_lock", "overcharge", "indicator", "backlight"))]
+        except Exception as e:  # never let this stop the heater from loading
+            _LOGGER.warning("%s: could not find the plug's switch: %s", self.entity_id, e)
+            return []
 
 
     # --- Power Sensor Change Callback ---
@@ -1014,7 +1178,10 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                     "%s: Auto-ON confirmed: %.1f W >= %.0f W twice, %ds apart. Setting mode to HEAT.",
                     self.entity_id, power, self._power_threshold, AUTO_ON_CONFIRM_SECONDS,
                 )
+                was_fan = self._attr_hvac_mode == HVACMode.FAN_ONLY
                 self._sync_mode(HVACMode.HEAT, "heating_detected")
+                if was_fan:
+                    self._dial_reset("left fan only on the heater itself")
             else:
                 _LOGGER.debug("%s: Auto-ON not confirmed (power %s).", self.entity_id, power)
         except asyncio.CancelledError:
@@ -1075,6 +1242,8 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             self._heat_unverified = False
             sent = wait_first
             temp_key_tried = False
+            saw_fan = False
+            last_press_at = datetime.now(timezone.utc)
             if wait_first:
                 await asyncio.sleep(MODE_STEP_SECONDS)  # the ON toggle lands first
             for press in range(MODE_MAX_PRESSES + 1):
@@ -1093,8 +1262,18 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                     _LOGGER.info("%s: Plug has not reported since the last IR (%.1f W); HEAT not verified yet.",
                                  self.entity_id, power)
                     return
+                if self._is_fan(power):
+                    saw_fan = True
                 if self._is_fan(power) == (target == HVACMode.FAN_ONLY):
                     _LOGGER.info("%s: Mode is %s (%.1f W) after %d press(es).", self.entity_id, target, power, press)
+                    if target == HVACMode.HEAT and saw_fan:
+                        if self._dial_synced_at is not None and self._dial_synced_at > last_press_at:
+                            # Nir 12-07: the monitor already pressed the dial from 23 to the target
+                            # after our last press here; resetting again sent 12 more UP presses.
+                            _LOGGER.info("%s: Out of fan only, and the dial was already synced since; no reset.",
+                                         self.entity_id)
+                        else:
+                            self._dial_reset("stepped out of fan only")
                     return
                 if press == MODE_MAX_PRESSES:
                     _LOGGER.warning("%s: Still %.1f W after %d mode presses; %s not reached.",
@@ -1111,6 +1290,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                     await self._activate_scene(self._temperature_up_scene, f"wake to heat ({press + 1})")
                 else:
                     await self._press_mode(f"step to {target} ({press + 1})")
+                last_press_at = datetime.now(timezone.utc)
                 sent = True
                 await asyncio.sleep(MODE_STEP_SECONDS)
         except asyncio.CancelledError:
@@ -1199,6 +1379,19 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         restored_temp = None
         if last_state is not None and last_state.attributes.get("power_cut_suspected"):
             self._power_cut_suspected = True
+        cut_known = self._power_cut_suspected    # the cut was already known before this start
+        if last_state is not None:
+            try:
+                if last_state.attributes.get("timer_carry_start") and last_state.attributes.get("timer_carry_off"):
+                    self._carry_start = datetime.fromisoformat(last_state.attributes["timer_carry_start"])
+                    self._carry_off_time = datetime.fromisoformat(last_state.attributes["timer_carry_off"])
+            except (TypeError, ValueError):
+                self._carry_start = self._carry_off_time = None
+        if last_state is not None:
+            try:
+                self._dial_extra = int(last_state.attributes.get("dial_extra") or 0)
+            except (TypeError, ValueError):
+                self._dial_extra = 0
         uptime = await self.hass.async_add_executor_job(_host_uptime)
         if uptime is not None:
             booted = datetime.now(timezone.utc) - timedelta(seconds=uptime)
@@ -1245,6 +1438,15 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         self._attr_hvac_mode = HVACMode.OFF
         self._attr_target_temperature = restored_temp if restored_temp is not None else self._default_temp # Use stored default
 
+        if self._power_cut_suspected and not cut_known:
+            # A power cut found at this start: the heater's dial is back at POWER_CUT_DIAL.
+            # The target stays what the user chose; _dial_sync presses the dial up to it
+            # once the heater is on.
+            self._dial_extra = round(POWER_CUT_DIAL - self._attr_target_temperature)
+            _LOGGER.info("%s: after the power cut the dial is taken to be %d; the chosen target is %.1f, "
+                         "so it is %d away.", self.entity_id, POWER_CUT_DIAL, self._attr_target_temperature,
+                         self._dial_extra)
+
         _LOGGER.debug("%s: Final initial state - Mode: %s, Target Temp: %.1f",
                       self.entity_id, self._attr_hvac_mode, self._attr_target_temperature)
 
@@ -1259,6 +1461,11 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             self._power_sensor_listener_remove = async_track_state_change_event(
                 self.hass, [self._power_usage_sensor], self._async_power_sensor_changed
             )
+            plug_switches = self._plug_switches()
+            if plug_switches:
+                self._plug_switch_listener_remove = async_track_state_change_event(
+                    self.hass, plug_switches, self._async_plug_switch_changed)
+                _LOGGER.info("%s: watching the plug's switch %s for power cuts.", self.entity_id, plug_switches)
             if last_state is not None and last_state.state == HVACMode.HEAT:
                 self._restore_heat(last_state)
             elif (last_state is not None and last_state.state == HVACMode.FAN_ONLY and self._mode_button
@@ -1314,6 +1521,8 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             _LOGGER.info("%s: Room %.1f is %.1f below its %.1f peak since before the restart. "
                          "Switched off while HA was down; staying OFF.", self.entity_id, room, peak - room, peak)
             self._last_sync_reason = "room_cooling"
+            if when("heat_started") is not None:      # a guess: if it heats again soon the timer goes on
+                self._carry_start, self._carry_off_time = when("heat_started"), now
             return
         self._attr_hvac_mode = HVACMode.HEAT
         self._heat_start_time = when("heat_started") or now
@@ -1345,6 +1554,10 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             self._power_sensor_listener_remove()
             _LOGGER.debug("%s: Removed power sensor listener.", self.entity_id)
             self._power_sensor_listener_remove = None
+
+        if self._plug_switch_listener_remove:
+            self._plug_switch_listener_remove()
+            self._plug_switch_listener_remove = None
 
         # Stop background tasks
         self._cancel_task("_verify_task")
