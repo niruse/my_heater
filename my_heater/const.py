@@ -1,5 +1,5 @@
 DOMAIN = "my_heater"
-PLATFORMS = ["climate"]
+PLATFORMS = ["climate", "button"]
 
 # Options
 CONF_POWER_THRESHOLD = "power_threshold"

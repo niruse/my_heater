@@ -144,6 +144,14 @@ Once configured, you can add the "My Heater" climate entity to your dashboard. Y
 - **Check without a heater:** `python sim/restart_sim.py my_heater/climate.py` (normal start, the 12-10 reboot, a stale -12 while heating, an abrupt stop mid-sync, real plug cut and fan reset still pressed, maintenance -2 kept). `python sim/dial_sim.py my_heater/climate.py` still prints `RESULT OK`.
 - **Open:** whether switching the heater on with its own remote puts the dial at 23 (22:58 on 12-10: 13 presses from -12; the display read 44 after the second 12 at 23:08, which fits a dial near 23 before 22:58). Not seen live yet.
 
+## 12-11: extending the auto-off timer
+
+- **Button:** every heater gets `button.<heater>_הארכה_15_דקות` (icon timer-plus). One press while the heater is on gives it 15 more minutes before the timer presses OFF. No IR is sent.
+- **Service:** `my_heater.extend_timer` with `entity_id` and `minutes` (1-120, default 15), for automations and the WhatsApp bot.
+- All extensions of one session together go no further than 120 minutes (`TIMER_EXTEND_MAX_MINUTES`). A new session (HEAT from OFF, the timer's own OFF, a manual OFF) starts again at 0. The extension is saved with the state (`timer_extra_minutes`) and `timer_ends` includes it.
+- Pressed while the heater is OFF, or with no timer set, it does nothing.
+- **Check without a heater:** `python sim/extend_sim.py my_heater/climate.py`.
+
 ## Known Issues / Limitations
 
 * **Sync Issues:** If the heater is physically controlled by its original remote without Home Assistant knowing, the state can become out of sync. The Auto-On feature helps detect when it's turned on externally, but detecting external "Off" is only possible via the timer or manual control within HA.

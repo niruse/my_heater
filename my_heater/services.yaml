@@ -1,0 +1,17 @@
+extend_timer:
+  name: Extend the auto-off timer
+  description: Give a running heater more minutes before the auto-off timer turns it off. No IR is sent.
+  target:
+    entity:
+      integration: my_heater
+      domain: climate
+  fields:
+    minutes:
+      name: Minutes
+      description: Minutes to add (all extensions of one session together at most 120).
+      default: 15
+      selector:
+        number:
+          min: 1
+          max: 120
+          unit_of_measurement: min

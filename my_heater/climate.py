@@ -151,6 +151,10 @@ DIAL_RESET_SEEN = ("plug", "fan")
 # the restore state only every 15 minutes and at a clean stop.
 DIAL_STORE_VERSION = 1
 WARMED_UP_SECONDS = 90           # 11-17 blow was 66 s
+# Extending the auto-off timer (Nir, 12-10): the extension button adds this much, and all
+# extensions of one session together go no further than TIMER_EXTEND_MAX_MINUTES.
+TIMER_EXTEND_MINUTES = 15
+TIMER_EXTEND_MAX_MINUTES = 120
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -172,7 +176,10 @@ async def async_setup_entry(
          )
          return False # Indicate setup failure
 
-    async_add_entities([MyHeaterClimate(hass=hass, config_entry=config_entry)])
+    entity = MyHeaterClimate(hass=hass, config_entry=config_entry)
+    # the extension button (button.py) finds its heater here
+    hass.data.setdefault(DOMAIN, {}).setdefault("entities", {})[config_entry.entry_id] = entity
+    async_add_entities([entity])
 
 
 # Inherit from RestoreEntity to enable state restoration
@@ -234,6 +241,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         self._fan_confirm_task = None       # Fan-mode double-check after a fan-band reading
         self._fan_zero_passes = 0           # Monitor passes at ~0 W while in FAN_ONLY
         self._heat_start_time = None        # When heating started (for timer)
+        self._timer_extra = 0               # minutes added to the timer this session (async_extend_timer)
         self._options_listener_remove = None # To unsubscribe from options updates
         self.last_mode_change_time = None   # Track last mode change for cooldowns
         self._last_command_time = None      # Last time WE sent the on/off IR toggle
@@ -302,6 +310,24 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
     def _timer_duration_minutes(self) -> int:
         """Return the configured timer duration in minutes."""
         return self._option("timer", 0)
+
+    @property
+    def _timer_limit_minutes(self) -> int:
+        """When the timer presses OFF, counted from heat_started: the option plus any extension."""
+        return self._timer_duration_minutes + self._timer_extra if self._timer_duration_minutes > 0 else 0
+
+    async def async_extend_timer(self, minutes=TIMER_EXTEND_MINUTES):
+        """Give the running heater more time before the auto-off timer (Nir, 12-10). No IR is sent."""
+        if (self._attr_hvac_mode == HVACMode.OFF or self._heat_start_time is None
+                or self._timer_duration_minutes <= 0):
+            _LOGGER.info("%s: extension asked while %s with no running timer: nothing to extend.",
+                         self.entity_id, self._attr_hvac_mode)
+            return
+        added = max(0, min(int(minutes), TIMER_EXTEND_MAX_MINUTES - self._timer_extra))
+        self._timer_extra += added
+        _LOGGER.info("%s: timer extended by %d min (%d in all this session).", self.entity_id, added,
+                     self._timer_extra)
+        self.async_write_ha_state()
 
     @property
     def _power_threshold(self) -> float:
@@ -402,10 +428,12 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             # Saved with the state, so a restart resumes the timer instead of restarting it
             "heat_started": self._heat_start_time.isoformat() if self._heat_start_time else None,
             # For the dashboard: when the auto-off timer will press OFF
-            "timer_ends": ((self._heat_start_time + timedelta(minutes=self._timer_duration_minutes)).isoformat()
+            "timer_ends": ((self._heat_start_time + timedelta(minutes=self._timer_limit_minutes)).isoformat()
                            if self._heat_start_time and self._timer_duration_minutes > 0
                            and self._attr_hvac_mode != HVACMode.OFF else None),
             "timer_minutes": self._timer_duration_minutes,
+            # Saved with the state: minutes the extension button added this session
+            "timer_extra_minutes": self._timer_extra,
             # Saved with the state: see TIMER_CARRY_MINUTES
             "timer_carry_start": self._carry_start.isoformat() if self._carry_start else None,
             "timer_carry_off": self._carry_off_time.isoformat() if self._carry_off_time else None,
@@ -530,6 +558,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             self._attr_hvac_mode = HVACMode.HEAT
             if current_mode != HVACMode.FAN_ONLY or self._heat_start_time is None:
                 self._heat_start_time = now # Record start time for timer (fan -> heat keeps it)
+                self._timer_extra = 0
                 self._reset_warm_up()
             self._rest_peak_temp = None  # a peak from an earlier session must not count
             self._last_heating_seen = now # Idle-off counts from here
@@ -550,6 +579,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             scene_activated = await self._send_toggle("turn OFF")
             self._attr_hvac_mode = HVACMode.OFF
             self._heat_start_time = None # Clear timer start time
+            self._timer_extra = 0
             self.last_mode_change_time = datetime.now(timezone.utc) # Record mode change time
             self._last_sync_reason = None
             # Double check in the background that the heater really stopped
@@ -565,6 +595,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             self._attr_hvac_mode = HVACMode.FAN_ONLY
             if self._heat_start_time is None:
                 self._heat_start_time = now # The timer covers fan only too
+                self._timer_extra = 0
             self.last_mode_change_time = now
             self._last_sync_reason = None
             self._fan_zero_passes = 0
@@ -755,7 +786,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                 self.entity_id, power, OFF_VERIFY_RETRIES + 1, still,
             )
             self._sync_mode(still, "off_failed")
-            timer_minutes = self._timer_duration_minutes
+            timer_minutes = self._timer_limit_minutes
             if reason.startswith("timer") and timer_minutes > TIMER_OFF_FAILED_RETRY_MINUTES:
                 # the timer already ran out once: try again soon, not after a whole new period
                 self._heat_start_time = datetime.now(timezone.utc) - timedelta(
@@ -817,6 +848,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                                  self.entity_id, (now - self._carry_off_time).total_seconds(), self._carry_start)
                 else:
                     self._heat_start_time = now
+                    self._timer_extra = 0
                     self._reset_warm_up()
             self._carry_start = self._carry_off_time = None
             if hvac_mode == HVACMode.HEAT:
@@ -857,7 +889,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                     self._rest_peak_temp = room if self._rest_peak_temp is None else max(self._rest_peak_temp, room)
 
                 # --- 1. Timer Check ---
-                timer_duration_minutes = self._timer_duration_minutes
+                timer_duration_minutes = self._timer_limit_minutes
                 if timer_duration_minutes > 0 and self._heat_start_time:
                     elapsed_seconds = (now - self._heat_start_time).total_seconds()
                     if elapsed_seconds >= timer_duration_minutes * 60:
@@ -873,6 +905,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                         await self._send_toggle("timer expired turn OFF")
                         self._attr_hvac_mode = HVACMode.OFF
                         self._heat_start_time = None
+                        self._timer_extra = 0
                         self.last_mode_change_time = datetime.now(timezone.utc)
                         self._last_sync_reason = "timer"
                         self.async_write_ha_state()
@@ -1565,6 +1598,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                 # OFF), so no reading yet also resumes; the monitor shows OFF if it then reads ~0 W.
                 try:
                     self._heat_start_time = datetime.fromisoformat(last_state.attributes["heat_started"])
+                    self._timer_extra = int(last_state.attributes.get("timer_extra_minutes") or 0)
                 except (KeyError, TypeError, ValueError):
                     pass
                 self._sync_mode(HVACMode.FAN_ONLY, "restored")
@@ -1616,6 +1650,10 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             return
         self._attr_hvac_mode = HVACMode.HEAT
         self._heat_start_time = when("heat_started") or now
+        try:
+            self._timer_extra = int(attrs.get("timer_extra_minutes") or 0) if when("heat_started") else 0
+        except (TypeError, ValueError):
+            self._timer_extra = 0
         self._last_heating_seen = seen or now
         self._rest_peak_temp = peak
         # A state saved before warmed_up existed counts as warmed: never nudge a resting heater

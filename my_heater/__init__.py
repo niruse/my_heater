@@ -3,7 +3,9 @@
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers import config_validation as cv
+import voluptuous as vol
 from homeassistant.helpers.typing import ConfigType
 
 # Assuming your const.py defines DOMAIN and PLATFORMS (likely ["climate"])
@@ -16,6 +18,19 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the My Heater component."""
     # This is usually empty for config flow integrations
     hass.data.setdefault(DOMAIN, {})
+
+    async def extend_timer(call: ServiceCall) -> None:
+        # one service for every heater (an entity service per platform would serve only the last entry)
+        wanted = set(call.data["entity_id"])
+        minutes = call.data["minutes"]
+        for entity in list(hass.data[DOMAIN].get("entities", {}).values()):
+            if entity.entity_id in wanted:
+                await entity.async_extend_timer(minutes)
+
+    hass.services.async_register(DOMAIN, "extend_timer", extend_timer, schema=vol.Schema({
+        vol.Required("entity_id"): cv.entity_ids,
+        vol.Optional("minutes", default=15): vol.All(vol.Coerce(int), vol.Range(min=1, max=120)),
+    }))
     _LOGGER.debug("Async_setup called for My Heater")
     return True
 
@@ -45,6 +60,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         # Clean up hass.data if you stored anything there for this entry
         hass.data[DOMAIN].pop(entry.entry_id, None)
+        hass.data[DOMAIN].get("entities", {}).pop(entry.entry_id, None)
         _LOGGER.debug("Successfully unloaded entry: %s", entry.entry_id)
 
     return unload_ok
