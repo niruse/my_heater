@@ -16,6 +16,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers import entity_registry as er
 # State restoration helper
 from homeassistant.helpers.restore_state import RestoreEntity # Use RestoreEntity for state restoration capabilities
+from homeassistant.helpers.storage import Store
 
 # Local constants
 from .const import (
@@ -140,6 +141,15 @@ MAX_DIAL_ABOVE_TARGET = 5
 # Temperature maintenance lowers the dial while the room is too warm, at most this far
 # below the chosen target (12-10).
 MAX_DIAL_BELOW_TARGET = 5
+# Why the heater's dial is taken to be back at POWER_CUT_DIAL. Only these are seen on the
+# heater itself; a reset pending for any other reason (or none saved) is dropped, never pressed.
+# 12-10 23:03: Supervisor rebooted the box on purpose (Core stopped cleanly); the short uptime
+# was taken for a house power cut, all three heaters got "dial at 23", and the parents heater,
+# heating at 35 all along, was pressed up 12 more (display 44).
+DIAL_RESET_SEEN = ("plug", "fan")
+# The dial is also kept in its own file, written after every press: Home Assistant writes
+# the restore state only every 15 minutes and at a clean stop.
+DIAL_STORE_VERSION = 1
 WARMED_UP_SECONDS = 90           # 11-17 blow was 66 s
 
 async def async_setup_entry(
@@ -253,6 +263,9 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         # maintenance lowered the dial on purpose: that is never pressed back (12-10: the
         # two undid each other every 2.5 minutes, down then up, while the heater worked).
         self._dial_reset_pending = False
+        self._dial_reset_origin = None      # one of DIAL_RESET_SEEN while a reset is pending
+        self._dial_store = None             # see DIAL_STORE_VERSION
+        self._dial_saved = None             # what the store holds (saves only on a change)
         self._dial_synced_at = None         # when _dial_sync last finished (see _step_mode_to)
         self._warmed_up = False             # A heating run of WARMED_UP_SECONDS seen this session
         self._heat_run_start = None         # Start of the current unbroken heating run
@@ -408,7 +421,41 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             # Saved with the state: how far the heater's dial is above the shown target
             "dial_extra": self._dial_extra,
             "dial_reset_pending": self._dial_reset_pending,
+            "dial_reset_origin": self._dial_reset_origin,
         }
+
+    def async_write_ha_state(self) -> None:
+        """Write the state, and the dial to its own store when it changed (see DIAL_STORE_VERSION)."""
+        super().async_write_ha_state()
+        self._save_dial()
+
+    def _save_dial(self) -> None:
+        if self._dial_store is None:
+            return
+        data = {"dial_extra": self._dial_extra, "dial_reset_pending": self._dial_reset_pending,
+                "dial_reset_origin": self._dial_reset_origin}
+        if data == self._dial_saved:
+            return
+        self._dial_saved = data
+        self.hass.async_create_task(self._dial_store.async_save(dict(data)))
+
+    def _restored_dial(self, saved):
+        """The dial state to start with, from what was saved (the store, else the restore state).
+
+        A pending reset comes back only when it was seen on the heater (DIAL_RESET_SEEN): a guess,
+        or a state saved before origins existed, is dropped and costs no presses.
+        """
+        try:
+            extra = int((saved or {}).get("dial_extra") or 0)
+        except (TypeError, ValueError):
+            extra = 0
+        pending = bool((saved or {}).get("dial_reset_pending")) and extra < 0
+        origin = (saved or {}).get("dial_reset_origin") if pending else None
+        if pending and origin not in DIAL_RESET_SEEN:
+            _LOGGER.info("%s: a dial reset of %d was saved without being seen on the heater (%s): dropped, "
+                         "no presses.", self.entity_id, extra, origin)
+            return 0, False, None
+        return extra, pending, origin
 
     def _power_level(self, power):
         """Bars level read from the plug: 1 fan, 2 half heat, 3 full heat (None at rest/off)."""
@@ -556,6 +603,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                  self._attr_target_temperature = target_temp
                  self._dial_extra = 0
                  self._dial_reset_pending = False
+                 self._dial_reset_origin = None
                  self.async_write_ha_state()
             return
 
@@ -576,6 +624,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
 
         self._dial_extra = 0   # the dial and the shown target are the same again
         self._dial_reset_pending = False
+        self._dial_reset_origin = None
         if success_count == steps:
             # If all steps succeeded, ensure it's exactly the requested target_temp
             self._attr_target_temperature = target_temp
@@ -1016,7 +1065,8 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         if self._dial_extra < 0:
             # only a dial that fell back after a power cut / fan only is pressed back up;
             # one that temperature maintenance lowered stays where it was put
-            return self._dial_reset_pending and (self._is_heating(power) or self._is_fan(power))
+            return (self._dial_reset_pending and self._dial_reset_origin in DIAL_RESET_SEEN
+                    and (self._is_heating(power) or self._is_fan(power)))
         # With temperature maintenance the dial is meant to sit above the target: that is
         # how the room is brought up to it, so it is not pressed back.
         return self._is_heating(power) and not self._temp_maintenance_enabled
@@ -1028,15 +1078,22 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         _LOGGER.info("%s: The dial is %d %s the chosen %.1f (%.1f W): temperature %s %d.", self.entity_id,
                      steps, "below" if up else "above", self._attr_target_temperature, power,
                      "up" if up else "down", steps)
-        done = await self._press_temp_keys(self._temperature_up_scene if up else self._temperature_down_scene,
-                                           steps, "dial to target")
-        self._dial_extra += done if up else -done
-        if up and self._dial_extra >= 0:
-            self._dial_reset_pending = False
+        start = self._dial_extra
+
+        def pressed(done):
+            # counted and saved after every press: a restart in the middle must not press again
+            self._dial_extra = start + (done if up else -done)
+            if up and self._dial_extra >= 0:
+                self._dial_reset_pending = False
+                self._dial_reset_origin = None
+            self.async_write_ha_state()
+
+        await self._press_temp_keys(self._temperature_up_scene if up else self._temperature_down_scene,
+                                    steps, "dial to target", on_press=pressed)
         self._dial_synced_at = datetime.now(timezone.utc)
         self.async_write_ha_state()
 
-    async def _press_temp_keys(self, scene, steps, description) -> int:
+    async def _press_temp_keys(self, scene, steps, description, on_press=None) -> int:
         """Press a temperature key `steps` times and return how many went out.
 
         A sleeping display takes the first press as 'show the setting', so a run that does
@@ -1058,6 +1115,8 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                 break
             done += 1
             self._last_temp_key_time = datetime.now(timezone.utc)
+            if on_press is not None and done % PRESSES_PER_DEGREE == 0:
+                on_press(done // PRESSES_PER_DEGREE)
             if i < presses - 1:
                 await asyncio.sleep(TEMP_KEY_GAP_SECONDS)
         return done // PRESSES_PER_DEGREE
@@ -1110,7 +1169,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
 
 
     # --- The heater's dial went back to POWER_CUT_DIAL ---
-    def _dial_reset(self, why):
+    def _dial_reset(self, why, origin):
         """The heater lost power, or left fan only: its dial shows POWER_CUT_DIAL again (Nir, 12-04).
 
         The chosen target stays; _dial_sync presses the dial back up to it once the heater is on.
@@ -1119,6 +1178,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             return
         self._dial_extra = round(POWER_CUT_DIAL - self._attr_target_temperature)
         self._dial_reset_pending = self._dial_extra < 0
+        self._dial_reset_origin = origin if self._dial_reset_pending else None
         _LOGGER.info("%s: %s: the dial is taken to be %d, %d from the chosen %.1f.", self.entity_id, why,
                      POWER_CUT_DIAL, self._dial_extra, self._attr_target_temperature)
         self.async_write_ha_state()
@@ -1131,7 +1191,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         if old_state is None or new_state is None or old_state.state != "on" or new_state.state != "off":
             return
         self._power_cut_suspected = True
-        self._dial_reset(f"the plug {new_state.entity_id} was switched off")
+        self._dial_reset(f"the plug {new_state.entity_id} was switched off", "plug")
 
     def _plug_switches(self):
         """The on/off switches of the plug that carries the power sensor (not child lock and the like)."""
@@ -1207,7 +1267,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                 was_fan = self._attr_hvac_mode == HVACMode.FAN_ONLY
                 self._sync_mode(HVACMode.HEAT, "heating_detected")
                 if was_fan:
-                    self._dial_reset("left fan only on the heater itself")
+                    self._dial_reset("left fan only on the heater itself", "fan")
             else:
                 _LOGGER.debug("%s: Auto-ON not confirmed (power %s).", self.entity_id, power)
         except asyncio.CancelledError:
@@ -1299,7 +1359,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                             _LOGGER.info("%s: Out of fan only, and the dial was already synced since; no reset.",
                                          self.entity_id)
                         else:
-                            self._dial_reset("stepped out of fan only")
+                            self._dial_reset("stepped out of fan only", "fan")
                     return
                 if press == MODE_MAX_PRESSES:
                     _LOGGER.warning("%s: Still %.1f W after %d mode presses; %s not reached.",
@@ -1413,16 +1473,16 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                     self._carry_off_time = datetime.fromisoformat(last_state.attributes["timer_carry_off"])
             except (TypeError, ValueError):
                 self._carry_start = self._carry_off_time = None
-        if last_state is not None:
-            try:
-                self._dial_extra = int(last_state.attributes.get("dial_extra") or 0)
-            except (TypeError, ValueError):
-                self._dial_extra = 0
-            saved = last_state.attributes.get("dial_reset_pending")
-            # a state saved before 12-10 has no flag: a dial far below the target can only
-            # be a power-cut reset (maintenance had never gone past 1 below)
-            self._dial_reset_pending = self._dial_extra < 0 and (
-                bool(saved) if saved is not None else self._dial_extra < -2)
+        self._dial_store = Store(self.hass, DIAL_STORE_VERSION, f"my_heater.dial.{self._attr_unique_id}")
+        try:
+            stored = await self._dial_store.async_load()
+        except Exception as e:  # a broken file must not stop the heater from loading
+            _LOGGER.warning("%s: could not read the saved dial: %s", self.entity_id, e)
+            stored = None
+        # The store is written after every press, the restore state only every 15 minutes
+        self._dial_extra, self._dial_reset_pending, self._dial_reset_origin = self._restored_dial(
+            stored if stored is not None else (last_state.attributes if last_state is not None else None))
+        self._dial_saved = None   # the first state write saves what was decided here
         uptime = await self.hass.async_add_executor_job(_host_uptime)
         if uptime is not None:
             booted = datetime.now(timezone.utc) - timedelta(seconds=uptime)
@@ -1470,14 +1530,12 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         self._attr_target_temperature = restored_temp if restored_temp is not None else self._default_temp # Use stored default
 
         if self._power_cut_suspected and not cut_known:
-            # A power cut found at this start: the heater's dial is back at POWER_CUT_DIAL.
-            # The target stays what the user chose; _dial_sync presses the dial up to it
-            # once the heater is on.
-            self._dial_extra = round(POWER_CUT_DIAL - self._attr_target_temperature)
-            self._dial_reset_pending = self._dial_extra < 0
-            _LOGGER.info("%s: after the power cut the dial is taken to be %d; the chosen target is %.1f, "
-                         "so it is %d away.", self.entity_id, POWER_CUT_DIAL, self._attr_target_temperature,
-                         self._dial_extra)
+            # Only a guess (12-10 23:03: a planned reboot of the box looked the same, and 12 presses
+            # went to a heater that had heated at 35 all along). The dial is not touched here: a real
+            # cut shows on the heater itself (it comes back in fan only, or the plug was switched
+            # off) and _dial_reset takes the dial to POWER_CUT_DIAL then.
+            _LOGGER.info("%s: the box may have lost power; the dial stays %d from the target until the "
+                         "heater shows it.", self.entity_id, self._dial_extra)
 
         _LOGGER.debug("%s: Final initial state - Mode: %s, Target Temp: %.1f",
                       self.entity_id, self._attr_hvac_mode, self._attr_target_temperature)

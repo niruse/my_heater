@@ -23,7 +23,7 @@ ns = {"asyncio": asyncio, "HVACMode": HVACMode, "_LOGGER": logging.getLogger("si
       "timedelta": timedelta, "datetime": None, "timezone": timezone}
 WANT = {"_dial_sync_due", "_dial_sync", "_maintain_temperature", "_keys_just_pressed", "_booting", "_dial_reset"}
 for n in tree.body:
-    if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant):
+    if isinstance(n, ast.Assign) and isinstance(n.value, (ast.Constant, ast.Tuple)):
         exec(ast.get_source_segment(src, n), ns)
     if isinstance(n, ast.ClassDef) and n.name == "MyHeaterClimate":
         for f in n.body:
@@ -56,6 +56,7 @@ class H:
     def __init__(self, target, room, extra=0, pending=False):
         self._attr_target_temperature, self.current_temperature = target, room
         self._dial_extra, self._dial_reset_pending = extra, pending
+        self._dial_reset_origin = "plug" if pending else None
         self._boot_time = CLOCK["now"] - timedelta(hours=1)
         self._last_heating_seen = CLOCK["now"]
         self.presses = []
@@ -65,9 +66,12 @@ class H:
     def _stepping_mode(self): return False
     def async_write_ha_state(self): pass
 
-    async def _press_temp_keys(self, scene, steps, why):
+    async def _press_temp_keys(self, scene, steps, why, on_press=None):
         self._last_temp_key_time = CLOCK["now"]
         self.presses.append((CLOCK["now"].strftime("%H:%M:%S"), scene, steps, why))
+        for i in range(steps):
+            if on_press:
+                on_press(i + 1)
         return steps
 
 

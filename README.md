@@ -136,6 +136,14 @@ Once configured, you can add the "My Heater" climate entity to your dashboard. Y
 - **Check without a heater:** `python sim/dial_sim.py my_heater/climate.py` plays 20 minutes of monitor passes on a fake heater. Old code: 8 up and 8 down. New code: 0 up, 5 down; after a power cut still 12 up.
 - **Not seen live yet.**
 
+## 12-11: a restart no longer presses the dial for a power cut it only guessed
+
+- **What was seen (parents' heater, 12-10):** at 23:03 the Supervisor rebooted the box (Core stopped cleanly). On start the short uptime was taken for a house power cut: all three heaters got "dial back at 23, 12 below 35" (`dial_extra` -12, `dial_reset_pending` true). The parents heater, heating at 35 the whole time, was pressed up 12 more at 23:08 and showed 44. The downstairs and bath heaters, OFF, kept the same -12 and would have been pressed +12 when switched on.
+- **Now:** a pending dial reset carries where it was seen, `dial_reset_origin`: `plug` (the plug was switched off) or `fan` (the heater left fan only). Only those are pressed back. A boot no longer moves the dial at all; a real cut shows on the heater (it comes back in fan only), and that sets the reset. A saved reset with no origin (any state saved before this version, and the -12 the three heaters hold now) is dropped on start, with no presses. The power-cut flag itself stays (one wake press when HEAT lands in fan only).
+- **Saved after every press:** the dial is also kept in `.storage/my_heater.dial.<entry>_climate`, written after each press. Home Assistant writes the restore state only every 15 minutes and at a clean stop, so an abrupt stop in the middle of a sync used to bring back the old -12 and press it all again. Now a restart after 5 of 12 presses presses the other 7.
+- **Check without a heater:** `python sim/restart_sim.py my_heater/climate.py` (normal start, the 12-10 reboot, a stale -12 while heating, an abrupt stop mid-sync, real plug cut and fan reset still pressed, maintenance -2 kept). `python sim/dial_sim.py my_heater/climate.py` still prints `RESULT OK`.
+- **Open:** whether switching the heater on with its own remote puts the dial at 23 (22:58 on 12-10: 13 presses from -12; the display read 44 after the second 12 at 23:08, which fits a dial near 23 before 22:58). Not seen live yet.
+
 ## Known Issues / Limitations
 
 * **Sync Issues:** If the heater is physically controlled by its original remote without Home Assistant knowing, the state can become out of sync. The Auto-On feature helps detect when it's turned on externally, but detecting external "Off" is only possible via the timer or manual control within HA.
