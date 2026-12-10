@@ -127,6 +127,15 @@ Once configured, you can add the "My Heater" climate entity to your dashboard. Y
 * Adjust the target temperature using the '+' and '-' buttons (or slider if your frontend supports it). This will trigger the Temp Up/Down scenes.
 * See the current room temperature (read from your specified sensor).
 
+## 12-10: temperature maintenance and dial sync no longer undo each other
+
+- **What was seen (parents' heater, 12-08 to 12-10):** with temperature maintenance on and the room more than 1 degree above the target while heating, the integration pressed temperature down, and 30 seconds later pressed it back up. This repeated every 2.5 minutes for as long as the heater worked.
+- **Why:** a negative dial offset had two meanings. Maintenance used it for "lowered on purpose"; dial sync read it as "the dial fell back to 23 after a power cut" and pressed it back up.
+- **Now:** a flag, `dial_reset_pending` (shown as an attribute, kept over a restart), marks a real reset (power cut, plug switched off, leaving fan only). Dial sync presses up only then. A dial that maintenance lowered stays there.
+- **Limits:** maintenance lowers the dial at most 5 below the target (`MAX_DIAL_BELOW_TARGET`), and not while a reset waits to be pressed back. The wake nudge no longer presses up once the dial is at the heater's maximum (50 on these heaters).
+- **Check without a heater:** `python sim/dial_sim.py my_heater/climate.py` plays 20 minutes of monitor passes on a fake heater. Old code: 8 up and 8 down. New code: 0 up, 5 down; after a power cut still 12 up.
+- **Not seen live yet.**
+
 ## Known Issues / Limitations
 
 * **Sync Issues:** If the heater is physically controlled by its original remote without Home Assistant knowing, the state can become out of sync. The Auto-On feature helps detect when it's turned on externally, but detecting external "Off" is only possible via the timer or manual control within HA.

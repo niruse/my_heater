@@ -137,6 +137,9 @@ WAKE_NUDGE_WINDOW_MINUTES = 30    # only this soon after HEAT started
 # The dial is never pushed more than this above the chosen target (Nir, 12-04: the parents
 # heater was pushed 16 above a target of 30 and heated for 26 minutes without a rest).
 MAX_DIAL_ABOVE_TARGET = 5
+# Temperature maintenance lowers the dial while the room is too warm, at most this far
+# below the chosen target (12-10).
+MAX_DIAL_BELOW_TARGET = 5
 WARMED_UP_SECONDS = 90           # 11-17 blow was 66 s
 
 async def async_setup_entry(
@@ -245,6 +248,11 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         # 12-02): a wake nudge leaves the dial above it, a power cut leaves the dial at
         # POWER_CUT_DIAL, and _dial_sync presses the keys until the two agree again.
         self._dial_extra = 0
+        # True when a negative _dial_extra means "the heater's dial fell back to
+        # POWER_CUT_DIAL" (to be pressed back up by _dial_sync). False when temperature
+        # maintenance lowered the dial on purpose: that is never pressed back (12-10: the
+        # two undid each other every 2.5 minutes, down then up, while the heater worked).
+        self._dial_reset_pending = False
         self._dial_synced_at = None         # when _dial_sync last finished (see _step_mode_to)
         self._warmed_up = False             # A heating run of WARMED_UP_SECONDS seen this session
         self._heat_run_start = None         # Start of the current unbroken heating run
@@ -399,6 +407,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             "wake_presses": self._wake_presses,
             # Saved with the state: how far the heater's dial is above the shown target
             "dial_extra": self._dial_extra,
+            "dial_reset_pending": self._dial_reset_pending,
         }
 
     def _power_level(self, power):
@@ -546,6 +555,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             if self._attr_target_temperature != target_temp or self._dial_extra:
                  self._attr_target_temperature = target_temp
                  self._dial_extra = 0
+                 self._dial_reset_pending = False
                  self.async_write_ha_state()
             return
 
@@ -565,6 +575,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         new_calculated_temp = max(self._attr_min_temp, min(self._attr_max_temp, new_calculated_temp))
 
         self._dial_extra = 0   # the dial and the shown target are the same again
+        self._dial_reset_pending = False
         if success_count == steps:
             # If all steps succeeded, ensure it's exactly the requested target_temp
             self._attr_target_temperature = target_temp
@@ -956,6 +967,9 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             and not self._warmed_up
             and self._wake_presses < WAKE_NUDGE_MAX_PRESSES
             and self._dial_extra < MAX_DIAL_ABOVE_TARGET
+            # the heater's dial ends at its maximum: more presses do nothing (Nir, 12-10)
+            and (self._attr_target_temperature is None
+                 or self._attr_target_temperature + self._dial_extra < self._attr_max_temp)
             and not self._booting(now)
             and not self._keys_just_pressed(now)
             and self._heat_start_time is not None
@@ -1000,7 +1014,9 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                 or self._stepping_mode() or not (self._pending_task is None or self._pending_task.done())):
             return False
         if self._dial_extra < 0:
-            return self._is_heating(power) or self._is_fan(power)
+            # only a dial that fell back after a power cut / fan only is pressed back up;
+            # one that temperature maintenance lowered stays where it was put
+            return self._dial_reset_pending and (self._is_heating(power) or self._is_fan(power))
         # With temperature maintenance the dial is meant to sit above the target: that is
         # how the room is brought up to it, so it is not pressed back.
         return self._is_heating(power) and not self._temp_maintenance_enabled
@@ -1015,6 +1031,8 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         done = await self._press_temp_keys(self._temperature_up_scene if up else self._temperature_down_scene,
                                            steps, "dial to target")
         self._dial_extra += done if up else -done
+        if up and self._dial_extra >= 0:
+            self._dial_reset_pending = False
         self._dial_synced_at = datetime.now(timezone.utc)
         self.async_write_ha_state()
 
@@ -1078,12 +1096,16 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                 self._temperature_up_scene, max(1, min(WAKE_NUDGE_STEPS, MAX_DIAL_ABOVE_TARGET - self._dial_extra)),
                 "monitor temp up")
             self.async_write_ha_state()
-        elif difference > 1 and self._is_heating(power) and dial > self._attr_min_temp:
+        elif (difference > 1 and self._is_heating(power) and dial > self._attr_min_temp
+              # a dial that waits to be pressed back up after a power cut is not lowered,
+              # and the dial goes no further than MAX_DIAL_BELOW_TARGET under the target
+              and not self._dial_reset_pending and self._dial_extra > -MAX_DIAL_BELOW_TARGET):
             _LOGGER.info("%s: Room %.1f is above the chosen %.1f and the heater heats (dial about %.0f): "
                          "temperature down.", self.entity_id, current_temp, target_temp, dial)
             self._last_maintenance_time = now
-            self._dial_extra -= await self._press_temp_keys(self._temperature_down_scene, WAKE_NUDGE_STEPS,
-                                                            "monitor temp down")
+            self._dial_extra -= await self._press_temp_keys(
+                self._temperature_down_scene,
+                max(1, min(WAKE_NUDGE_STEPS, MAX_DIAL_BELOW_TARGET + self._dial_extra)), "monitor temp down")
             self.async_write_ha_state()
 
 
@@ -1096,6 +1118,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         if self._attr_target_temperature is None:
             return
         self._dial_extra = round(POWER_CUT_DIAL - self._attr_target_temperature)
+        self._dial_reset_pending = self._dial_extra < 0
         _LOGGER.info("%s: %s: the dial is taken to be %d, %d from the chosen %.1f.", self.entity_id, why,
                      POWER_CUT_DIAL, self._dial_extra, self._attr_target_temperature)
         self.async_write_ha_state()
@@ -1395,6 +1418,11 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                 self._dial_extra = int(last_state.attributes.get("dial_extra") or 0)
             except (TypeError, ValueError):
                 self._dial_extra = 0
+            saved = last_state.attributes.get("dial_reset_pending")
+            # a state saved before 12-10 has no flag: a dial far below the target can only
+            # be a power-cut reset (maintenance had never gone past 1 below)
+            self._dial_reset_pending = self._dial_extra < 0 and (
+                bool(saved) if saved is not None else self._dial_extra < -2)
         uptime = await self.hass.async_add_executor_job(_host_uptime)
         if uptime is not None:
             booted = datetime.now(timezone.utc) - timedelta(seconds=uptime)
@@ -1446,6 +1474,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
             # The target stays what the user chose; _dial_sync presses the dial up to it
             # once the heater is on.
             self._dial_extra = round(POWER_CUT_DIAL - self._attr_target_temperature)
+            self._dial_reset_pending = self._dial_extra < 0
             _LOGGER.info("%s: after the power cut the dial is taken to be %d; the chosen target is %.1f, "
                          "so it is %d away.", self.entity_id, POWER_CUT_DIAL, self._attr_target_temperature,
                          self._dial_extra)
