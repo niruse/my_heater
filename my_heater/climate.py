@@ -154,7 +154,7 @@ WARMED_UP_SECONDS = 90           # 11-17 blow was 66 s
 # Extending the auto-off timer (Nir, 12-10): the extension button adds this much, and all
 # extensions of one session together go no further than TIMER_EXTEND_MAX_MINUTES.
 TIMER_EXTEND_MINUTES = 15
-TIMER_EXTEND_MAX_MINUTES = 120
+TIMER_EXTEND_MAX_MINUTES = 30   # Nir 12-11: at most 2 presses (2 x 15 min) per session
 
 async def async_setup_entry(
     hass: HomeAssistant,
