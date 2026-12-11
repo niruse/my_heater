@@ -159,6 +159,7 @@ Once configured, you can add the "My Heater" climate entity to your dashboard. Y
 - **Downstairs heater:** its -12 (origin `plug`) is real: its plug was switched off 12-11 00:41:59 (14 s) and its cloud twin 14:02-14:04. The next switch-on presses it up 12 as designed.
 - **Not covered:** a heater switched off on its own button while HA still shows HEAT can get up to 12 catch-up presses before HA notices (an off heater probably ignores them). The catch-up count starts again after a restart.
 - **Check without a heater:** `python sim/catchup_sim.py my_heater/climate.py` (real dial 23 believed 35: 9 catch-up presses, room 31 after 30 min instead of ~25; parents, rest near the target and an off heater: none).
+- **Deployed 12-12 01:39:** commit 87753f0 copied to the box (backup `climate.py.bak-20261212`), HA core restarted. After the restart: parents heating (extra 0, 32.1/38), kids off (extra 5), downstairs off (extra -12, plug reset pending). No my_heater errors. Not pushed to GitHub yet.
 
 ## Known Issues / Limitations
 
