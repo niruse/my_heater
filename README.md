@@ -152,6 +152,14 @@ Once configured, you can add the "My Heater" climate entity to your dashboard. Y
 - Pressed while the heater is OFF, or with no timer set, it does nothing.
 - **Check without a heater:** `python sim/extend_sim.py my_heater/climate.py`.
 
+## 12-12: the temperature names of Home Assistant 2026.11
+
+- **What was seen:** on Home Assistant 2026.11 the log says that `MyHeaterClimate` provides the deprecated `_attr_temperature_unit` and `current_temperature` and writes the deprecated `_attr_target_temperature`, and that this stops working in Home Assistant 2027.11.
+- **Why:** 2026.11 renamed the climate temperature members to `native_temperature_unit`, `native_current_temperature` and `native_target_temperature`. Older versions know only the old names.
+- **Now:** the entity gives both sets of names, so it works before and after 2026.11 and the warnings are gone. The chosen target is kept in the integration's own field (`_target_temp`). Nothing else changes: same presses, same saved state, same attributes.
+- **Check without a heater:** `python sim/names_sim.py my_heater/climate.py` (old and new names give the same values; the old storage name is no longer used). Run with a Python that has Home Assistant installed, it also loads the real entity and checks the state and the log; this passed on 2026.10.0 and on 2026.11.0. `dial_sim.py`, `restart_sim.py` and `extend_sim.py` still print `RESULT OK`.
+- **Not seen live yet.**
+
 ## Known Issues / Limitations
 
 * **Sync Issues:** If the heater is physically controlled by its original remote without Home Assistant knowing, the state can become out of sync. The Auto-On feature helps detect when it's turned on externally, but detecting external "Off" is only possible via the timer or manual control within HA.

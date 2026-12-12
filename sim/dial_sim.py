@@ -54,7 +54,7 @@ class H:
     _dial_synced_at = None
 
     def __init__(self, target, room, extra=0, pending=False):
-        self._attr_target_temperature, self.current_temperature = target, room
+        self._target_temp, self.native_current_temperature = target, room
         self._dial_extra, self._dial_reset_pending = extra, pending
         self._dial_reset_origin = "plug" if pending else None
         self._boot_time = CLOCK["now"] - timedelta(hours=1)

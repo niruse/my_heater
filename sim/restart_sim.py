@@ -77,7 +77,7 @@ class Heater:
     def __init__(self, saved, store, mode=HVACMode.HEAT, keys_fail_after=None):
         self.hass = FakeHass()
         self._attr_hvac_mode = mode
-        self._attr_target_temperature = 35.0
+        self._target_temp = 35.0
         self._dial_store = store
         self._dial_saved = None
         self.presses = 0
