@@ -152,6 +152,15 @@ Once configured, you can add the "My Heater" climate entity to your dashboard. Y
 - Pressed while the heater is OFF, or with no timer set, it does nothing.
 - **Check without a heater:** `python sim/extend_sim.py my_heater/climate.py`.
 
+## 12-11 night: a heater whose dial is lower than Home Assistant believes catches up
+
+- **What was seen:** the kids heater (`climate.shyrvtym_mbtyh`) was switched on by hand at 22:05 with HA believing its dial at 35. It heated 1.5 min and stopped by itself at a room of 20.9, then again at 23.1 after two wake presses: its real dial was near 23. Nothing on the plug showed why (no plug switch-off, no fan-only step; earlier hand switch-ons on 12-09/12-10 reached 34-35.8 with no presses, so switching on does not reset the dial). Maintenance then stopped at `MAX_DIAL_ABOVE_TARGET` (+5), so the room would have stayed near 26.
+- **Now:** while the heater rests (no heating for 2 min) after heating this session, with the room below the target and 6 or more below the believed dial (`DIAL_LOW_GAP`), the believed dial is wrong. Temperature up is pressed without moving the believed dial: up to 6 at once (`DIAL_CATCH_UP_BURST`), one burst per maintenance interval, at most 12 per session (`DIAL_CATCH_UP_MAX`). The parents heater with a right dial (38) never stopped below a room of 32.6 on 12-11 18:16-18:46, so it gets none.
+- **Downstairs heater:** its -12 (origin `plug`) is real: its plug was switched off 12-11 00:41:59 (14 s) and its cloud twin 14:02-14:04. The next switch-on presses it up 12 as designed.
+- **Not covered:** a heater switched off on its own button while HA still shows HEAT can get up to 12 catch-up presses before HA notices (an off heater probably ignores them). The catch-up count starts again after a restart.
+- **Check without a heater:** `python sim/catchup_sim.py my_heater/climate.py` (real dial 23 believed 35: 9 catch-up presses, room 31 after 30 min instead of ~25; parents, rest near the target and an off heater: none).
+- **Deployed 12-12 01:39:** commit 87753f0 copied to the box (backup `climate.py.bak-20261212`), HA core restarted. After the restart: parents heating (extra 0, 32.1/38), kids off (extra 5), downstairs off (extra -12, plug reset pending). No my_heater errors. Not pushed to GitHub yet.
+
 ## 12-12: the temperature names of Home Assistant 2026.11
 
 - **What was seen:** on Home Assistant 2026.11 the log says that `MyHeaterClimate` provides the deprecated `_attr_temperature_unit` and `current_temperature` and writes the deprecated `_attr_target_temperature`, and that this stops working in Home Assistant 2027.11.

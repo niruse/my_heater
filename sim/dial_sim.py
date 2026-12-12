@@ -21,7 +21,7 @@ class HVACMode(str, enum.Enum):
 
 ns = {"asyncio": asyncio, "HVACMode": HVACMode, "_LOGGER": logging.getLogger("sim"),
       "timedelta": timedelta, "datetime": None, "timezone": timezone}
-WANT = {"_dial_sync_due", "_dial_sync", "_maintain_temperature", "_keys_just_pressed", "_booting", "_dial_reset"}
+WANT = {"_dial_sync_due", "_dial_sync", "_maintain_temperature", "_keys_just_pressed", "_booting", "_dial_reset", "_dial_catch_up_due"}
 for n in tree.body:
     if isinstance(n, ast.Assign) and isinstance(n.value, (ast.Constant, ast.Tuple)):
         exec(ast.get_source_segment(src, n), ns)
@@ -65,6 +65,9 @@ class H:
     def _is_fan(self, p): return p is not None and 10 <= p <= 60
     def _stepping_mode(self): return False
     def async_write_ha_state(self): pass
+    def _in_settle_window(self, now=None): return False
+    _heat_start_time = None
+    _catch_up_presses = 0
 
     async def _press_temp_keys(self, scene, steps, why, on_press=None):
         self._last_temp_key_time = CLOCK["now"]

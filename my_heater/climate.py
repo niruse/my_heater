@@ -154,6 +154,16 @@ WARMED_UP_SECONDS = 90           # 11-17 blow was 66 s
 # Extending the auto-off timer (Nir, 12-10): the extension button adds this much, and all
 # extensions of one session together go no further than TIMER_EXTEND_MAX_MINUTES.
 TIMER_EXTEND_MINUTES = 15
+# The dial is lower than Home Assistant believes (12-11 22:05, kids heater: HA said 35, the
+# heater stopped by itself at a room of 20.9 and again at 23.1). Nothing on the plug showed
+# why. A heater that rests (no heating for 2 min) with the room DIAL_LOW_GAP or more below the
+# believed dial and below the target, after heating this session, gets temperature-up presses
+# that do not move the believed dial: up to DIAL_CATCH_UP_BURST at once, one burst per
+# maintenance interval, at most DIAL_CATCH_UP_MAX per session.
+# The parents heater at dial 38 never fully stopped below a room of 32.6 (12-11 18:16-18:46).
+DIAL_LOW_GAP = 6
+DIAL_CATCH_UP_MAX = 12
+DIAL_CATCH_UP_BURST = 6
 TIMER_EXTEND_MAX_MINUTES = 30   # Nir 12-11: at most 2 presses (2 x 15 min) per session
 
 async def async_setup_entry(
@@ -277,6 +287,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         self._dial_reset_pending = False
         self._dial_reset_origin = None      # one of DIAL_RESET_SEEN while a reset is pending
         self._dial_store = None             # see DIAL_STORE_VERSION
+        self._catch_up_presses = 0          # this session, see DIAL_LOW_GAP
         self._dial_saved = None             # what the store holds (saves only on a change)
         self._dial_synced_at = None         # when _dial_sync last finished (see _step_mode_to)
         self._warmed_up = False             # A heating run of WARMED_UP_SECONDS seen this session
@@ -1020,6 +1031,7 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         self._warmed_up = False
         self._heat_run_start = None
         self._heat_runs = 0
+        self._catch_up_presses = 0
 
     def _track_heat_run(self, now, power):
         """Follow heating runs: one of WARMED_UP_SECONDS, or a second one, ends the warm-up."""
@@ -1197,7 +1209,19 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
         # has just started must not get a press (Nir, 12-02).
         rested = (self._last_heating_seen is None
                   or (now - self._last_heating_seen).total_seconds() >= WAKE_NUDGE_IDLE_SECONDS)
-        if (difference < -1 and not self._is_heating(power) and rested and dial < self._attr_max_temp
+        if self._dial_catch_up_due(now, power, difference, rested):
+            # the heater's thermostat stops about where the room is: bring its dial up to a few
+            # degrees under the believed one, at most DIAL_CATCH_UP_BURST at a time
+            steps = max(1, min(DIAL_CATCH_UP_BURST, DIAL_CATCH_UP_MAX - self._catch_up_presses,
+                               int(dial - DIAL_LOW_GAP - current_temp) + 1))
+            _LOGGER.info("%s: Room %.1f is below the chosen %.1f and the heater stopped by itself: its dial "
+                         "is lower than the believed %.0f. Temperature up %d (catch-up %d/%d so far), the "
+                         "believed dial stays.", self.entity_id, current_temp, target_temp, dial, steps,
+                         self._catch_up_presses, DIAL_CATCH_UP_MAX)
+            self._last_maintenance_time = now
+            self._catch_up_presses += await self._press_temp_keys(self._temperature_up_scene, steps, "dial catch-up")
+            self.async_write_ha_state()
+        elif (difference < -1 and not self._is_heating(power) and rested and dial < self._attr_max_temp
                 and self._dial_extra < MAX_DIAL_ABOVE_TARGET and not self._booting(now)):
             _LOGGER.info("%s: Room %.1f is below the chosen %.1f and the heater rests (dial about %.0f): "
                          "temperature up.", self.entity_id, current_temp, target_temp, dial)
@@ -1219,6 +1243,17 @@ class MyHeaterClimate(ClimateEntity, RestoreEntity):
                 max(1, min(WAKE_NUDGE_STEPS, MAX_DIAL_BELOW_TARGET + self._dial_extra)), "monitor temp down")
             self.async_write_ha_state()
 
+
+    def _dial_catch_up_due(self, now, power, difference, rested) -> bool:
+        """The heater rests far below the target although the believed dial is above it (see DIAL_LOW_GAP)."""
+        dial = self._target_temp + self._dial_extra
+        return (difference < -1 and self.native_current_temperature <= dial - DIAL_LOW_GAP and rested
+                and not self._is_heating(power) and not self._is_fan(power)
+                and self._dial_extra >= 0 and not self._dial_reset_pending
+                and self._catch_up_presses < DIAL_CATCH_UP_MAX
+                and self._heat_start_time is not None and self._last_heating_seen is not None
+                and self._last_heating_seen >= self._heat_start_time   # it heated in this session: it is on
+                and not self._booting(now) and not self._in_settle_window(now))
 
     # --- The heater's dial went back to POWER_CUT_DIAL ---
     def _dial_reset(self, why, origin):
