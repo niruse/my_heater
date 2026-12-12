@@ -53,7 +53,7 @@ class Heater:
 
     def __init__(self, target, believed_extra, real_dial, room, on=True):
         self._attr_hvac_mode = HVACMode.HEAT
-        self._attr_target_temperature = target
+        self._target_temp = target
         self._dial_extra = believed_extra
         self._dial_reset_pending = False
         self.real_dial, self.room, self.on = real_dial, room, on
@@ -65,7 +65,8 @@ class Heater:
         self._catch_up_presses = 0
         self.ups = self.downs = 0
 
-    current_temperature = property(lambda self: self.room)
+    native_current_temperature = property(lambda self: self.room)
+    current_temperature = native_current_temperature
     def _is_heating(self, p): return p is not None and p >= 100
     def _is_fan(self, p): return p is not None and 10 <= p <= 60
     def _stepping_mode(self): return False
@@ -109,7 +110,7 @@ results = []
 def check(name, ok, h):
     results.append(ok)
     print(f"{'OK ' if ok else 'BAD'} {name}: up {h.ups}, down {h.downs}, catch-up {h._catch_up_presses}, "
-          f"real dial {h.real_dial}, believed {h._attr_target_temperature + h._dial_extra:.0f}, room {h.room:.1f}")
+          f"real dial {h.real_dial}, believed {h._target_temp + h._dial_extra:.0f}, room {h.room:.1f}")
 
 
 async def main():
